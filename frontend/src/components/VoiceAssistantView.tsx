@@ -88,17 +88,29 @@ export const VoiceAssistantView: React.FC<VoiceAssistantViewProps> = ({
   const playerRef = useRef<PcmPlayer24k | null>(null);
   const demoSessionId = useRef(`demo-${Math.random().toString(36).slice(2, 9)}`);
 
-  const appendTranscript = (role: TranscriptEntry['role'], text: string) => {
+  const appendTranscript = (role: TranscriptEntry['role'], text: string, streamAppend = false) => {
     if (!text.trim()) return;
-    setTranscript((prev) => [
-      ...prev,
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        role,
-        text,
-        timestamp: new Date().toLocaleTimeString(),
-      },
-    ]);
+    setTranscript((prev) => {
+      if (streamAppend && prev.length > 0 && prev[prev.length - 1].role === role) {
+        const updated = [...prev];
+        const last = updated[updated.length - 1];
+        const separator = last.text.endsWith(' ') || text.startsWith(' ') ? '' : ' ';
+        updated[updated.length - 1] = {
+          ...last,
+          text: `${last.text}${separator}${text}`,
+        };
+        return updated;
+      }
+      return [
+        ...prev,
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role,
+          text,
+          timestamp: new Date().toLocaleTimeString(),
+        },
+      ];
+    });
   };
 
   const stopLiveSession = () => {
@@ -174,9 +186,9 @@ export const VoiceAssistantView: React.FC<VoiceAssistantViewProps> = ({
           playerRef.current?.interrupt();
           appendTranscript('system', 'Barge-in detected — cleared audio playback buffer.');
         } else if (msg.type === 'input_transcript') {
-          appendTranscript('dealer', msg.text);
+          appendTranscript('dealer', msg.text, true);
         } else if (msg.type === 'output_transcript' || msg.type === 'model_text') {
-          appendTranscript('assistant', msg.text);
+          appendTranscript('assistant', msg.text, true);
         } else if (msg.type === 'tool_call') {
           setToolTrace((prev) => [...prev, { id: msg.id, name: msg.name, args: msg.args }]);
         } else if (msg.type === 'tool_result') {

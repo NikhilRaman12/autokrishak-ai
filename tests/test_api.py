@@ -43,6 +43,40 @@ def test_rest_endpoints_and_demo_workflow(temp_db: Path) -> None:
         assert exec_data["order_id"].startswith("ORD-")
         assert exec_data["dispatch_id"].startswith("DSP-")
 
+        # Scenario 1: multi-item Urea & DAP order for DLR-101
+        t4 = client.post(
+            "/api/demo/turn",
+            json={"session_id": sid, "utterance": "Hello, this is Kisan Seva Agro Kendra DLR-101. I need 40 bags of Urea and 15 bags of DAP for tomorrow."},
+        )
+        assert t4.status_code == 200
+        assert t4.json()["order_preview"]["status"] == "READY_FOR_CONFIRMATION"
+        assert len(t4.json()["order_preview"]["items"]) == 2
+
+        # Scenario 3: insufficient stock guardrail (switching dealer/order without manual reset)
+        t5 = client.post(
+            "/api/demo/turn",
+            json={"session_id": sid, "utterance": "DLR-103 here, I want 500 bags of NPK 19:19:19."},
+        )
+        assert t5.status_code == 200
+        assert "Insufficient stock" in t5.json()["assistant_reply"]
+
+        # Scenario 4: HOLD dealer guardrail
+        t6 = client.post(
+            "/api/demo/turn",
+            json={"session_id": sid, "utterance": "Deccan Crop Care DLR-106 requesting 20 bags of Urea."},
+        )
+        assert t6.status_code == 200
+        assert "HOLD" in t6.json()["assistant_reply"]
+
+        # REST ROI endpoint check
+        roi = client.post(
+            "/api/roi/calculate",
+            json={"orders_per_day": 120, "manual_minutes_per_order": 8.5, "assisted_minutes_per_order": 2.0, "working_days_per_year": 300},
+        )
+        assert roi.status_code == 200
+        assert roi.json()["is_illustrative_estimate"] is True
+        assert roi.json()["estimated_hours_saved"] == 3900.0
+
 
 def test_websocket_handles_missing_or_invalid_credentials_honestly(temp_db: Path, monkeypatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)

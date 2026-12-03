@@ -511,14 +511,26 @@ class DemoSessionEngine:
             state["awaiting_sku_clarification"] = None
 
         # Extract dealer code or known dealer hint
+        detected_dealer = None
         dealer_match = re.search(r"\b(DLR-\d{3})\b", text, re.IGNORECASE)
         if dealer_match:
-            state["dealer_query"] = dealer_match.group(1).upper()
+            detected_dealer = dealer_match.group(1).upper()
         else:
             for hint in ["kisan seva", "malwa", "doaba", "guntur green", "haryana beej", "deccan crop", "nashik", "indore", "ludhiana", "karnal", "warangal"]:
                 if hint in lower:
-                    state["dealer_query"] = hint
+                    detected_dealer = hint
                     break
+
+        if detected_dealer and detected_dealer != state.get("dealer_query"):
+            # New dealer mentioned: start a fresh draft cleanly
+            state["dealer_query"] = detected_dealer
+            state["items"] = []
+            state["pending_preview"] = None
+            state["awaiting_sku_clarification"] = None
+            state["priority"] = "standard"
+            state["delivery_date"] = "tomorrow"
+        elif detected_dealer:
+            state["dealer_query"] = detected_dealer
 
         # Extract product quantity + product phrase if present
         qty_matches = re.findall(
