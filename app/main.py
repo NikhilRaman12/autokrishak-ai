@@ -17,6 +17,7 @@ from app.config import (
     DEFAULT_LIVE_MODEL,
     DEFAULT_VOICE_NAME,
 )
+from app.core.auth import authenticate_access_token, resolve_scoped_distributor
 from app.core.middleware import ObservabilityAndSecurityMiddleware
 from app.db.seed import init_db
 from app.live_agent import run_gemini_live_bridge
@@ -97,16 +98,84 @@ def create_app(db_path: Path | str = DEFAULT_DB_PATH) -> FastAPI:
                         "type": "session_status",
                         "status": "HANDSHAKE_ERROR",
                         "live": False,
+                        "fallback_to_text": True,
                         "message": "Expected 'start' handshake.",
                     }
                 )
+                await websocket.close(code=4400)
                 return
+
+            auth_header = websocket.headers.get("authorization", "")
+            header_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+            raw_token = (
+                header_token
+                or str(websocket.query_params.get("token") or "").strip()
+                or str(init_cfg.get("token") or "").strip()
+            )
+            try:
+                current_user = authenticate_access_token(raw_token, db_path=db_path)
+            except HTTPException as auth_exc:
+                await websocket.send_json(
+                    {
+                        "type": "session_status",
+                        "status": "AUTH_REQUIRED",
+                        "live": False,
+                        "fallback_to_text": True,
+                        "message": auth_exc.detail,
+                    }
+                )
+                await websocket.close(code=4401)
+                return
+
+            if not current_user.has_permission("conversations:use"):
+                await websocket.send_json(
+                    {
+                        "type": "session_status",
+                        "status": "FORBIDDEN",
+                        "live": False,
+                        "fallback_to_text": True,
+                        "message": "Role lacks conversations:use permission for live voice sessions.",
+                    }
+                )
+                await websocket.close(code=4403)
+                return
+
+            try:
+                scoped_distributor = resolve_scoped_distributor(current_user, init_cfg.get("distributor_id"))
+            except HTTPException as tenant_exc:
+                await websocket.send_json(
+                    {
+                        "type": "session_status",
+                        "status": "TENANT_FORBIDDEN",
+                        "live": False,
+                        "fallback_to_text": True,
+                        "message": tenant_exc.detail,
+                    }
+                )
+                await websocket.close(code=4403)
+                return
+
+            dealer_lock = (
+                current_user.dealer_code
+                if current_user.role_code == "RETAILER" and current_user.dealer_code
+                else init_cfg.get("dealer_code")
+            )
 
             await run_gemini_live_bridge(
                 websocket,
-                distributor_id=init_cfg.get("distributor_id") or "DIST-WEST-01",
+                distributor_id=scoped_distributor,
+                actor_user_id=current_user.user_id,
+                actor_role=current_user.role_code,
+                dealer_code_lock=dealer_lock,
                 model_id=init_cfg.get("model") or DEFAULT_LIVE_MODEL,
                 voice_name=init_cfg.get("voice") or DEFAULT_VOICE_NAME,
+                ui_language=init_cfg.get("ui_language") or current_user.preferred_language,
+                state_code=init_cfg.get("state_code") or current_user.preferred_state,
+                conversation_id=init_cfg.get("conversation_id"),
+                idempotency_key=init_cfg.get("idempotency_key"),
+                resumption_handle=init_cfg.get("resumption_handle"),
+                vad_mode=init_cfg.get("vad_mode") or "auto",
+                client_factory=getattr(application.state, "live_client_factory", None),
                 db_path=db_path,
             )
         except WebSocketDisconnect:
@@ -118,6 +187,7 @@ def create_app(db_path: Path | str = DEFAULT_DB_PATH) -> FastAPI:
                         "type": "session_status",
                         "status": "WS_ERROR",
                         "live": False,
+                        "fallback_to_text": True,
                         "message": str(exc),
                     }
                 )

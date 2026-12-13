@@ -3,17 +3,21 @@ import {
   AlertCircle,
   CheckCircle2,
   GitBranch,
+  ImagePlus,
   Mic,
   MicOff,
+  Paperclip,
   PhoneOff,
   Radio,
+  RefreshCw,
   RotateCcw,
   Send,
   ShieldCheck,
   Volume2,
+  X,
 } from 'lucide-react';
-import { api } from '../api';
-import { MicStreamer16k, PcmPlayer24k } from '../audio/liveAudio';
+import { api, getStoredAccessToken } from '../api';
+import { MicStreamer16k, PcmPlayer24k, readFileAsBase64 } from '../audio/liveAudio';
 import { useLocale } from '../context/LocaleContext';
 import { useToast } from '../context/ToastContext';
 import { formatINR } from '../i18n/translations';
@@ -37,6 +41,14 @@ interface ChatTurn {
   text: string;
   language?: LanguageCode;
   timestamp: string;
+  attachmentLabel?: string;
+}
+
+interface PendingAttachment {
+  kind: 'image' | 'audio';
+  name: string;
+  mimeType: string;
+  base64: string;
 }
 
 const FIVE_SCENARIOS: Array<{
@@ -99,6 +111,7 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
   const [inputState, setInputState] = useState<StateCode>(activeState);
   const [utterance, setUtterance] = useState('');
   const [messages, setMessages] = useState<ChatTurn[]>([]);
+  const [interimTranscript, setInterimTranscript] = useState('');
   const [detectedLang, setDetectedLang] = useState<LanguageCode>(language);
   const [extractionSource, setExtractionSource] = useState<string>('DETERMINISTIC_ADAPTER');
   const [nodeTrace, setNodeTrace] = useState<Array<{ node: string; status: string; [k: string]: unknown }>>([]);
@@ -115,19 +128,45 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [readbackState, setReadbackState] = useState<'IDLE' | 'READY' | 'SPOKEN'>('IDLE');
   const [busy, setBusy] = useState(false);
+
+  // Live API Audio, VAD, Resumption & Multimodal state
+  const [vadMode, setVadMode] = useState<'auto' | 'manual'>('auto');
+  const [vadSignal, setVadSignal] = useState<string>('IDLE');
+  const [pttActive, setPttActive] = useState(false);
   const [micActive, setMicActive] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [resumptionHandle, setResumptionHandle] = useState<string | null>(null);
+  const [tokenUsage, setTokenUsage] = useState<number | null>(null);
+  const [fallbackMode, setFallbackMode] = useState<boolean>(!geminiConfigured);
+  const [attachment, setAttachment] = useState<PendingAttachment | null>(null);
   const [liveStatus, setLiveStatus] = useState<string>(
-    geminiConfigured ? 'Gemini Live WebSocket ready.' : 'Offline / Deterministic Adapter active (no GEMINI_API_KEY configured).'
+    geminiConfigured
+      ? 'Gemini Live WebSocket ready (Auto VAD + SessionResumption).'
+      : 'Graceful Text & Multimodal Adapter active (no GEMINI_API_KEY configured).'
   );
 
   const wsRef = useRef<WebSocket | null>(null);
   const micRef = useRef<MicStreamer16k | null>(null);
   const playerRef = useRef<PcmPlayer24k | null>(null);
+  const manualStopRef = useRef(false);
+  const resumptionRef = useRef<string | null>(null);
+  const conversationIdRef = useRef<string | undefined>(undefined);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
 
   const canApprove = user.permissions.includes('orders:approve');
 
-  const pushMsg = (role: ChatTurn['role'], text: string, lang?: LanguageCode) => {
+  useEffect(() => {
+    conversationIdRef.current = conversationId;
+  }, [conversationId]);
+
+  useEffect(() => {
+    resumptionRef.current = resumptionHandle;
+  }, [resumptionHandle]);
+
+  const pushMsg = (role: ChatTurn['role'], text: string, lang?: LanguageCode, attachmentLabel?: string) => {
     setMessages((prev) => [
       ...prev,
       {
@@ -136,18 +175,25 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
         text,
         language: lang,
         timestamp: new Date().toLocaleTimeString(),
+        attachmentLabel,
       },
     ]);
   };
 
-  const stopLive = () => {
+  const cleanupTransport = (sendStop = false) => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     micRef.current?.stop();
     micRef.current = null;
     playerRef.current?.close();
     playerRef.current = null;
     if (wsRef.current) {
       try {
-        wsRef.current.send(JSON.stringify({ type: 'stop' }));
+        if (sendStop && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'stop' }));
+        }
         wsRef.current.close();
       } catch {
         // ignore
@@ -155,80 +201,258 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
       wsRef.current = null;
     }
     setMicActive(false);
+    setMicMuted(false);
     setMicLevel(0);
+    setPttActive(false);
+    setInterimTranscript('');
+    setVadSignal('IDLE');
     onLiveConnectedChange(false);
   };
 
-  useEffect(() => () => stopLive(), []);
+  const stopLive = () => {
+    manualStopRef.current = true;
+    cleanupTransport(true);
+    setLiveStatus('Live session stopped; Graceful Text Mode remains active.');
+  };
 
-  const connectLiveAudio = () => {
-    stopLive();
+  useEffect(() => () => cleanupTransport(true), []);
+
+  // Propagate UI context updates to an active Live socket without reconnecting
+  useEffect(() => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'update_context',
+          ui_language: inputLanguage,
+          state_code: inputState,
+          idempotency_key: idempotencyKey,
+        })
+      );
+    }
+  }, [inputLanguage, inputState, idempotencyKey]);
+
+  const connectLiveAudio = (overrideHandle?: string | null) => {
+    manualStopRef.current = false;
+    cleanupTransport(false);
+
+    const token = getStoredAccessToken();
+    if (!token) {
+      setFallbackMode(true);
+      setLiveStatus('Authentication token missing; sign in again before opening Live Audio.');
+      return;
+    }
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/live`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
     playerRef.current = new PcmPlayer24k();
-    setLiveStatus('Connecting to Gemini Live...');
+    setLiveStatus(overrideHandle ? 'Resuming Gemini Live session...' : 'Connecting to Gemini Live...');
 
     ws.onopen = () => {
       ws.send(
         JSON.stringify({
           type: 'start',
+          token,
           distributor_id: user.distributor_id || 'DIST-WEST-01',
+          dealer_code: user.dealer_code || undefined,
           model: liveModel,
           voice: voiceName,
+          ui_language: inputLanguage,
+          state_code: inputState,
+          conversation_id: conversationIdRef.current,
+          idempotency_key: idempotencyKey,
+          vad_mode: vadMode,
+          resumption_handle: overrideHandle ?? resumptionRef.current ?? undefined,
         })
       );
     };
+
     ws.onmessage = async (ev) => {
       if (ev.data instanceof ArrayBuffer) {
+        setVadSignal('MODEL_SPEAKING');
         playerRef.current?.enqueuePcm16(ev.data);
         return;
       }
       const msg = JSON.parse(ev.data as string);
+      if (msg.conversation_id && !conversationIdRef.current) {
+        setConversationId(msg.conversation_id);
+      }
+
       if (msg.type === 'session_status') {
         setLiveStatus(msg.message);
-        onLiveConnectedChange(Boolean(msg.live));
-        if (msg.live && !micRef.current) {
-          try {
-            const mic = new MicStreamer16k();
-            await mic.start(
-              (pcm) => {
-                if (ws.readyState === WebSocket.OPEN) ws.send(pcm);
-              },
-              setMicLevel
-            );
-            micRef.current = mic;
-            setMicActive(true);
-          } catch {
-            setLiveStatus('Connected (microphone permission unavailable; use text input).');
+        const isLive = Boolean(msg.live);
+        onLiveConnectedChange(isLive);
+        if (msg.fallback_to_text) {
+          setFallbackMode(true);
+          setExtractionSource('GRACEFUL_TEXT_FALLBACK');
+          micRef.current?.stop();
+          micRef.current = null;
+          setMicActive(false);
+          notify('info', msg.message);
+          return;
+        }
+        if (isLive) {
+          setFallbackMode(false);
+          setExtractionSource(`GEMINI_LIVE:${liveModel || 'native-audio'}`);
+          if (!micRef.current) {
+            try {
+              const mic = new MicStreamer16k();
+              await mic.start(
+                (pcm) => {
+                  if (ws.readyState === WebSocket.OPEN) ws.send(pcm);
+                },
+                setMicLevel
+              );
+              micRef.current = mic;
+              setMicActive(true);
+            } catch {
+              setLiveStatus('Gemini Live connected (microphone unavailable; use text or image capture).');
+            }
           }
         }
+      } else if (msg.type === 'session_resumption') {
+        if (msg.handle) {
+          setResumptionHandle(msg.handle);
+        }
+      } else if (msg.type === 'go_away') {
+        setLiveStatus(msg.message || 'Rotating Gemini Live session...');
+      } else if (msg.type === 'vad_signal') {
+        setVadSignal(String(msg.signal || 'ACTIVE'));
+      } else if (msg.type === 'tool_call') {
+        setNodeTrace((prev) => [...prev, { node: `Tool:${msg.name}`, status: 'RUNNING' }]);
+      } else if (msg.type === 'tool_result') {
+        const resStatus = String(msg.result?.status || 'OK');
+        setNodeTrace((prev) => [...prev, { node: `Tool:${msg.name}`, status: resStatus }]);
+        if (resStatus === 'AMBIGUOUS' && Array.isArray(msg.result?.candidates)) {
+          setClarification({
+            query: String(msg.result?.query || 'Product'),
+            quantity: 1,
+            unit: msg.result.candidates[0]?.unit || 'units',
+            candidates: msg.result.candidates,
+          });
+        }
+      } else if (msg.type === 'tool_call_cancelled') {
+        setNodeTrace((prev) => [...prev, { node: 'ToolCallCancellation', status: 'INTERRUPTED' }]);
       } else if (msg.type === 'input_transcript') {
-        pushMsg('retailer', msg.text);
+        if (msg.final === false) {
+          setInterimTranscript(msg.text);
+        } else {
+          setInterimTranscript('');
+          pushMsg('retailer', msg.text, detectedLang);
+        }
       } else if (msg.type === 'output_transcript') {
-        pushMsg('assistant', msg.text);
+        pushMsg('assistant', msg.text, detectedLang);
       } else if (msg.type === 'interrupted') {
         playerRef.current?.interrupt();
+        setVadSignal('INTERRUPTED');
+        setInterimTranscript('');
+        pushMsg('system', 'Caller interrupted (barge-in detected; playback buffer cleared).');
       } else if (msg.type === 'order_staged' && msg.order) {
         setStagedOrder(msg.order);
+        setClarification(null);
         setReadbackState('READY');
         onOrderMutated();
+      } else if (msg.type === 'turn_complete') {
+        setVadSignal('IDLE');
+        if (msg.detected_language) {
+          setDetectedLang(msg.detected_language as LanguageCode);
+        }
+      } else if (msg.type === 'usage' && typeof msg.total_tokens === 'number') {
+        setTokenUsage(msg.total_tokens);
       }
     };
+
     ws.onclose = () => {
       onLiveConnectedChange(false);
       setMicActive(false);
+      if (!manualStopRef.current && resumptionRef.current) {
+        setLiveStatus('Live socket dropped; auto-resuming session...');
+        reconnectTimerRef.current = window.setTimeout(() => {
+          connectLiveAudio(resumptionRef.current);
+        }, 1200);
+      }
     };
+  };
+
+  const toggleMicMute = () => {
+    if (!micRef.current) return;
+    const next = !micMuted;
+    micRef.current.setMuted(next);
+    setMicMuted(next);
+    if (next && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'audio_stream_end' }));
+    }
+  };
+
+  const toggleManualPtt = () => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    const next = !pttActive;
+    setPttActive(next);
+    wsRef.current.send(JSON.stringify({ type: next ? 'activity_start' : 'activity_end' }));
+    setVadSignal(next ? 'MANUAL_SPEECH_START' : 'MANUAL_SPEECH_END');
+  };
+
+  const handleFileAttach = async (e: React.ChangeEvent<HTMLInputElement>, kind: 'image' | 'audio') => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) {
+      notify('error', 'Selected file exceeds 4 MB limit.');
+      return;
+    }
+    try {
+      const { base64, mimeType } = await readFileAsBase64(file);
+      setAttachment({ kind, name: file.name, mimeType, base64 });
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Unable to attach file');
+    }
   };
 
   const handleTurn = async (textOverride?: string, idemOverride?: string, allowPartial = false) => {
     const text = (textOverride ?? utterance).trim();
-    if (!text) return;
+    const currentAtt = attachment;
+    if (!text && !currentAtt) return;
+
+    // Route live turns over WebSocket when Gemini Live Audio session is active and no REST audio upload is pending
+    if (
+      liveConnected &&
+      wsRef.current?.readyState === WebSocket.OPEN &&
+      !allowPartial &&
+      (!currentAtt || currentAtt.kind === 'image')
+    ) {
+      if (currentAtt?.kind === 'image') {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'image',
+            mime_type: currentAtt.mimeType,
+            data_b64: currentAtt.base64,
+            caption: text,
+          })
+        );
+        pushMsg('retailer', text || `[Image attached: ${currentAtt.name}]`, inputLanguage, currentAtt.name);
+        setAttachment(null);
+        if (!textOverride) setUtterance('');
+        return;
+      }
+      if (text) {
+        wsRef.current.send(JSON.stringify({ type: 'text', text }));
+        pushMsg('retailer', text, inputLanguage);
+        if (!textOverride) setUtterance('');
+        return;
+      }
+    }
+
     setBusy(true);
     setValidationError(null);
-    pushMsg('retailer', text, inputLanguage);
+    pushMsg(
+      'retailer',
+      text || `[Multimodal ${currentAtt?.kind}: ${currentAtt?.name}]`,
+      inputLanguage,
+      currentAtt?.name
+    );
     if (!textOverride) setUtterance('');
+    if (currentAtt) setAttachment(null);
 
     try {
       const res = await api.conversationTurn({
@@ -239,7 +463,13 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
         dealer_code: user.dealer_code || undefined,
         idempotency_key: idemOverride || idempotencyKey,
         allow_partial_fulfilment: allowPartial,
-        channel: 'TEXT',
+        channel: currentAtt ? 'MULTIMODAL' : 'TEXT',
+        ...(currentAtt?.kind === 'audio'
+          ? { audio_b64: currentAtt.base64, audio_mime_type: currentAtt.mimeType }
+          : {}),
+        ...(currentAtt?.kind === 'image'
+          ? { image_b64: currentAtt.base64, image_mime_type: currentAtt.mimeType }
+          : {}),
       });
       setConversationId(res.conversation_id);
       setDetectedLang(res.detected_language);
@@ -305,7 +535,7 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
       (window as unknown as { SpeechRecognition?: new () => { lang: string; interimResults: boolean; onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; start: () => void }; webkitSpeechRecognition?: new () => { lang: string; interimResults: boolean; onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; start: () => void } }).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: new () => { lang: string; interimResults: boolean; onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; start: () => void } }).webkitSpeechRecognition;
     if (!SpeechRec) {
-      pushMsg('system', 'Browser Web Speech Recognition not available; type request or connect Gemini Live Audio.');
+      pushMsg('system', 'Browser Web Speech Recognition not available; use Live Audio or upload audio / type below.');
       return;
     }
     const rec = new SpeechRec();
@@ -319,7 +549,10 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
   };
 
   const resetSession = () => {
+    cleanupTransport(true);
     setConversationId(undefined);
+    setResumptionHandle(null);
+    setTokenUsage(null);
     setIdempotencyKey(`IDEM-${Date.now()}`);
     setMessages([]);
     setNodeTrace([]);
@@ -327,6 +560,7 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
     setPartialProposals([]);
     setStagedOrder(null);
     setValidationError(null);
+    setAttachment(null);
     setReadbackState('IDLE');
   };
 
@@ -363,6 +597,16 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
               <option value="ta-IN">தமிழ் (ta-IN)</option>
               <option value="mr-IN">मराठी (mr-IN)</option>
             </select>
+            <select
+              value={vadMode}
+              onChange={(e) => setVadMode(e.target.value as 'auto' | 'manual')}
+              aria-label="VAD Mode"
+              disabled={liveConnected}
+              className="px-2 py-1.5 text-xs border border-slate-300 rounded-md bg-white font-medium disabled:opacity-60"
+            >
+              <option value="auto">Auto VAD</option>
+              <option value="manual">Manual PTT VAD</option>
+            </select>
             <button
               type="button"
               onClick={resetSession}
@@ -374,37 +618,53 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
             {!liveConnected ? (
               <button
                 type="button"
-                onClick={connectLiveAudio}
+                onClick={() => connectLiveAudio(null)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#0b1426] hover:bg-slate-800 text-white text-xs font-medium"
               >
                 <Radio className="w-3.5 h-3.5 text-cyan-400" />
                 <span>{strings.voice.startLive}</span>
               </button>
             ) : (
-              <button
-                type="button"
-                onClick={stopLive}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium"
-              >
-                <PhoneOff className="w-3.5 h-3.5" />
-                <span>{strings.voice.stopLive}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                {resumptionHandle && (
+                  <button
+                    type="button"
+                    onClick={() => connectLiveAudio(resumptionHandle)}
+                    title="Resume Live Socket"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-cyan-600 text-cyan-700 hover:bg-cyan-50 text-xs font-medium"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Resume</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={stopLive}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  <span>{strings.voice.stopLive}</span>
+                </button>
+              </div>
             )}
           </div>
         }
       />
 
-      {/* Audio & Session Status Strip */}
+      {/* Audio, VAD & Session Status Strip */}
       <div className="bg-[#0b1426] text-slate-200 rounded-lg px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2">
-          <span className={`w-2 h-2 rounded-full ${liveConnected ? 'bg-emerald-400' : 'bg-cyan-400'}`} />
-          <span>{liveStatus}</span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className={`w-2 h-2 rounded-full shrink-0 ${liveConnected ? 'bg-emerald-400 animate-pulse' : fallbackMode ? 'bg-amber-400' : 'bg-cyan-400'}`} />
+          <span className="truncate">{liveStatus}</span>
         </div>
         <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-cyan-300">
           <span>{strings.voice.detectedLanguage}: {detectedLang}</span>
+          <span>VAD: {vadSignal}</span>
           <span>Read-Back: {readbackState}</span>
-          <span>Idempotency: {idempotencyKey}</span>
-          {micActive && <span>Mic RMS: {(micLevel * 100).toFixed(0)}%</span>}
+          <span>Idem: {idempotencyKey}</span>
+          {resumptionHandle && <span className="text-emerald-300">Resumable</span>}
+          {tokenUsage !== null && <span>Tokens: {tokenUsage}</span>}
+          {micActive && <span>Mic: {micMuted ? 'MUTED' : `${(micLevel * 100).toFixed(0)}%`}</span>}
         </div>
       </div>
 
@@ -430,17 +690,39 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
 
       {/* 3-Column Enterprise Workspace: Left Conversation | Centre Extracted Details | Right Validation & Approval */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* LEFT: Conversation & Audio Interaction (5 cols) */}
-        <section className="lg:col-span-5 bg-white rounded-lg border border-slate-200 flex flex-col min-h-[470px]">
-          <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">1. Conversation & Audio Capture</h2>
-            <span className="font-mono text-[10px] text-slate-500">{conversationId || 'NEW_SESSION'}</span>
+        {/* LEFT: Conversation & Multimodal Audio Interaction (5 cols) */}
+        <section className="lg:col-span-5 bg-white rounded-lg border border-slate-200 flex flex-col min-h-[480px]">
+          <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-900">1. Live Audio & Multimodal Capture</h2>
+            <div className="flex items-center gap-2">
+              {liveConnected && vadMode === 'manual' && (
+                <button
+                  type="button"
+                  onClick={toggleManualPtt}
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                    pttActive ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-800 hover:bg-slate-300'
+                  }`}
+                >
+                  {pttActive ? 'End Turn (ActivityEnd)' : 'Push-to-Talk'}
+                </button>
+              )}
+              {micActive && (
+                <button
+                  type="button"
+                  onClick={toggleMicMute}
+                  className="px-2 py-0.5 rounded border border-slate-300 bg-white text-[10px] font-mono text-slate-700"
+                >
+                  {micMuted ? 'Unmute Mic' : 'Mute Mic'}
+                </button>
+              )}
+              <span className="font-mono text-[10px] text-slate-500">{conversationId || 'NEW_SESSION'}</span>
+            </div>
           </div>
 
           <div className="flex-1 p-3.5 space-y-2.5 overflow-y-auto max-h-[380px]">
-            {messages.length === 0 && (
+            {messages.length === 0 && !interimTranscript && (
               <div className="text-xs text-slate-400 py-10 text-center">
-                Speak via microphone, select a scenario above, or type a multilingual retailer request below.
+                Start Gemini Live native audio, upload an order slip image / audio clip, or use a multilingual text request below.
               </div>
             )}
             {messages.map((m) => (
@@ -458,6 +740,12 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
                   <span>{m.role.toUpperCase()} {m.language ? `(${m.language})` : ''}</span>
                   <span>{m.timestamp}</span>
                 </div>
+                {m.attachmentLabel && (
+                  <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-blue-200 text-[10px] font-mono text-blue-800">
+                    <Paperclip className="w-2.5 h-2.5" />
+                    <span>{m.attachmentLabel}</span>
+                  </div>
+                )}
                 <div className="text-slate-900 leading-relaxed">{m.text}</div>
                 {m.role === 'assistant' && (
                   <button
@@ -471,6 +759,12 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
                 )}
               </div>
             ))}
+
+            {interimTranscript && (
+              <div className="p-2 rounded-lg bg-blue-50/50 border border-dashed border-blue-300 ml-6 text-xs text-slate-600 italic">
+                Listening: {interimTranscript}...
+              </div>
+            )}
 
             {clarification && (
               <div className="p-3 rounded-lg bg-cyan-50 border border-cyan-200 space-y-2">
@@ -509,13 +803,38 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
             )}
           </div>
 
+          {attachment && (
+            <div className="mx-3 mb-1 px-2.5 py-1.5 rounded-md bg-slate-100 border border-slate-200 flex items-center justify-between text-xs">
+              <span className="font-mono text-[11px] text-slate-700 truncate">
+                Attached {attachment.kind}: {attachment.name}
+              </span>
+              <button type="button" onClick={() => setAttachment(null)} aria-label="Remove attachment" className="text-slate-500 hover:text-slate-800">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <form
             onSubmit={(e) => {
               e.preventDefault();
               void handleTurn();
             }}
-            className="p-3 border-t border-slate-200 flex items-center gap-2"
+            className="p-3 border-t border-slate-200 flex items-center gap-1.5"
           >
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => void handleFileAttach(e, 'image')}
+            />
+            <input
+              ref={audioInputRef}
+              type="file"
+              accept="audio/*"
+              className="hidden"
+              onChange={(e) => void handleFileAttach(e, 'audio')}
+            />
             <button
               type="button"
               onClick={startBrowserVoiceDictation}
@@ -525,17 +844,35 @@ export const VoiceOrderWorkspace: React.FC<VoiceOrderWorkspaceProps> = ({
             >
               {micActive ? <Mic className="w-4 h-4 text-emerald-600" /> : <MicOff className="w-4 h-4" />}
             </button>
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              title="Attach order slip or product label photo"
+              aria-label="Attach multimodal image"
+              className="p-2 rounded-md border border-slate-300 text-slate-700 hover:bg-slate-50"
+            >
+              <ImagePlus className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => audioInputRef.current?.click()}
+              title="Attach recorded audio clip (fallback)"
+              aria-label="Attach recorded audio"
+              className="p-2 rounded-md border border-slate-300 text-slate-700 hover:bg-slate-50"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
             <input
               type="text"
               value={utterance}
               onChange={(e) => setUtterance(e.target.value)}
-              placeholder="Enter or speak multilingual order..."
+              placeholder={liveConnected ? 'Send message/image to live Gemini session...' : 'Enter or attach multilingual order...'}
               aria-label="Order utterance"
               className="flex-1 px-3 py-1.5 border border-slate-300 rounded-md text-xs focus:ring-2 focus:ring-cyan-600 focus:outline-none"
             />
             <button
               type="submit"
-              disabled={busy || !utterance.trim()}
+              disabled={busy || (!utterance.trim() && !attachment)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-medium disabled:opacity-50"
             >
               <Send className="w-3.5 h-3.5" />

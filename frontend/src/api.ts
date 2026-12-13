@@ -287,7 +287,11 @@ export const api = {
       dealer_code?: string;
       idempotency_key?: string;
       allow_partial_fulfilment?: boolean;
-      channel?: 'TEXT' | 'VOICE_TRANSCRIPT' | 'LIVE_AUDIO';
+      channel?: 'TEXT' | 'VOICE_TRANSCRIPT' | 'LIVE_AUDIO' | 'MULTIMODAL';
+      audio_b64?: string;
+      audio_mime_type?: string;
+      image_b64?: string;
+      image_mime_type?: string;
     },
     distributor_id?: string
   ) =>

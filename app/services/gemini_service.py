@@ -33,6 +33,7 @@ class ExtractedOrderPayload(BaseModel):
     crop_hint: Optional[str] = Field(default=None, description="Crop mentioned such as RICE, WHEAT, COTTON, CHILLI, BANANA.")
     delivery_date: Optional[str] = Field(default=None)
     priority: Literal["standard", "urgent", "scheduled"] = "standard"
+    transcript_text: Optional[str] = Field(default=None, description="Verbatim transcript or visual slip summary extracted from audio/image.")
     items: list[ExtractedOrderItem] = Field(default_factory=list)
 
 
@@ -172,9 +173,9 @@ def deterministic_extract_order(utterance: str, ui_language: str = "en-IN") -> E
         rf"(\d+(?:\.\d+)?)\s*({UNIT_TOKENS_RE})?\s*(?:of|की|के|च्या)?\s*({PROD_GROUP_RE})",
         re.IGNORECASE | re.UNICODE,
     )
-    # Pattern B: "<product> (च्या/की)? <qty> <unit?>" — require whitespace before quantity
+    # Pattern B: "<product>(च्या)? <qty> <unit?>" — require whitespace before quantity
     pat_prod_first = re.compile(
-        rf"({PROD_GROUP_RE})(?:\s+(?:च्या|की|के))?\s+(\d+(?:\.\d+)?)\s*({UNIT_TOKENS_RE})?",
+        rf"({PROD_GROUP_RE})(?:\s*(?:च्या|की|के))?\s+(\d+(?:\.\d+)?)\s*({UNIT_TOKENS_RE})?",
         re.IGNORECASE | re.UNICODE,
     )
 
@@ -225,10 +226,13 @@ def extract_order_with_gemini(
     ui_language: str = "en-IN",
     audio_bytes: bytes | None = None,
     audio_mime_type: str = "audio/wav",
+    image_bytes: bytes | None = None,
+    image_mime_type: str = "image/jpeg",
     correlation_id: str | None = None,
 ) -> tuple[ExtractedOrderPayload, str]:
     """
     Use Google Gemini `google-genai` structured output when GEMINI_API_KEY is configured and circuit is closed.
+    Supports text, uploaded audio recordings, and images (order slips / labels).
     Falls back cleanly to deterministic multilingual extractor without fabricating live Gemini responses.
     """
     api_key = get_gemini_api_key()
@@ -237,18 +241,19 @@ def extract_order_with_gemini(
 
     prompt = (
         "You are an agricultural input distributor order parser for India (languages: en-IN, hi-IN, te-IN, ta-IN, mr-IN). "
-        "Extract ONLY what the user explicitly stated. Do NOT guess pack sizes (500ml vs 1L), prices, or stock. "
+        "Extract ONLY what the user explicitly stated in speech, text, or attached image. Do NOT guess pack sizes (500ml vs 1L), prices, or stock. "
         "Preserve product phrases faithfully in their original script or English SKU name. "
-        f"Utterance: {utterance}"
+        "If audio or image is provided, populate `transcript_text` with the faithful transcription or visible handwritten order items. "
+        f"Utterance: {utterance or '[Inspect attached audio/image]'}"
     )
 
     client = genai.Client(api_key=api_key)
-    contents: Any = prompt
+    parts: list[Any] = [prompt]
     if audio_bytes:
-        contents = [
-            prompt,
-            types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime_type),
-        ]
+        parts.append(types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime_type))
+    if image_bytes:
+        parts.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime_type))
+    contents: Any = parts if len(parts) > 1 else prompt
 
     last_exc: Exception | None = None
     for attempt in range(GEMINI_MAX_RETRIES + 1):

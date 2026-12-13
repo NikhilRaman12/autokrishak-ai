@@ -8,6 +8,7 @@ import { CommandCentreView } from '../components/CommandCentreView';
 import { AgentControlCentreView } from '../components/AgentControlCentreView';
 import { CropStateView } from '../components/CropStateView';
 import { GovernanceAdminView } from '../components/GovernanceAdminView';
+import { VoiceOrderWorkspace } from '../components/VoiceOrderWorkspace';
 import { TRANSLATIONS } from '../i18n/translations';
 import type { LanguageCode, UserProfile } from '../types';
 
@@ -242,5 +243,29 @@ describe('AutoKirshak-AI Enterprise Control Tower UI', () => {
     expect(screen.getByText('Chilli')).toBeInTheDocument();
     expect(screen.getByText('MAJOR')).toBeInTheDocument();
     expect(screen.getByText('UNAVAILABLE')).toBeInTheDocument();
+  });
+
+  it('renders VoiceOrderWorkspace with VAD mode selector, multimodal attachment controls, and graceful fallback status', () => {
+    render(
+      <ToastProvider>
+        <LocaleProvider>
+          <VoiceOrderWorkspace
+            user={MANAGER_USER}
+            geminiConfigured={false}
+            liveModel="gemini-2.5-flash-native-audio-preview-12-2025"
+            voiceName="Aoede"
+            liveConnected={false}
+            onLiveConnectedChange={vi.fn()}
+            onOrderMutated={vi.fn()}
+          />
+        </LocaleProvider>
+      </ToastProvider>
+    );
+
+    expect(screen.getByLabelText('VAD Mode')).toBeInTheDocument();
+    expect(screen.getByLabelText('Attach multimodal image')).toBeInTheDocument();
+    expect(screen.getByLabelText('Attach recorded audio')).toBeInTheDocument();
+    expect(screen.getByText(/Graceful Text & Multimodal Adapter active/i)).toBeInTheDocument();
+    expect(screen.getByText(/A\. Telugu Order/i)).toBeInTheDocument();
   });
 });

@@ -161,13 +161,17 @@ class FulfilmentActionRequest(BaseModel):
 
 class ConversationTurnRequest(BaseModel):
     conversation_id: Optional[str] = None
-    utterance: str = Field(..., min_length=1)
+    utterance: str = ""
     ui_language: LanguageCode = "en-IN"
     state_code: StateCode = "MH"
     dealer_code: Optional[str] = None
     idempotency_key: Optional[str] = None
     allow_partial_fulfilment: bool = False
-    channel: Literal["TEXT", "VOICE_TRANSCRIPT", "LIVE_AUDIO"] = "TEXT"
+    channel: Literal["TEXT", "VOICE_TRANSCRIPT", "LIVE_AUDIO", "MULTIMODAL"] = "TEXT"
+    audio_b64: Optional[str] = None
+    audio_mime_type: str = "audio/wav"
+    image_b64: Optional[str] = None
+    image_mime_type: str = "image/jpeg"
 
 
 class StateCropConfigUpdate(BaseModel):

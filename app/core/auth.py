@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
@@ -56,17 +57,18 @@ class CurrentUser:
         }
 
 
-def get_current_user(
-    request: Request,
-    creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+def authenticate_access_token(
+    token: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
 ) -> CurrentUser:
-    if not creds or not creds.credentials:
+    """Validate a Bearer access token and hydrate CurrentUser from active DB state."""
+    if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication credentials required.",
         )
     try:
-        payload = decode_jwt(creds.credentials)
+        payload = decode_jwt(token)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -79,7 +81,6 @@ def get_current_user(
             detail="Access token required.",
         )
 
-    db_path = getattr(request.app.state, "db_path", DEFAULT_DB_PATH)
     conn = get_connection(db_path)
     try:
         user_row = conn.execute(
@@ -117,6 +118,19 @@ def get_current_user(
         preferred_state=user_row["preferred_state"],
         permissions=perms,
     )
+
+
+def get_current_user(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> CurrentUser:
+    if not creds or not creds.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication credentials required.",
+        )
+    db_path = getattr(request.app.state, "db_path", DEFAULT_DB_PATH)
+    return authenticate_access_token(creds.credentials, db_path=db_path)
 
 
 def require_permission(permission: str):

@@ -88,6 +88,10 @@ def run_agent_turn(
     idempotency_key: str | None = None,
     allow_partial_fulfilment: bool = False,
     channel: str = "TEXT",
+    audio_bytes: bytes | None = None,
+    audio_mime_type: str = "audio/wav",
+    image_bytes: bytes | None = None,
+    image_mime_type: str = "image/jpeg",
     actor_user_id: str | None = None,
     actor_role: str | None = None,
     correlation_id: str | None = None,
@@ -173,7 +177,15 @@ def run_agent_turn(
                 "order": None,
             }
         else:
-            extracted, extraction_source = extract_order_with_gemini(utterance, ui_language=ui_language, correlation_id=correlation_id)
+            extracted, extraction_source = extract_order_with_gemini(
+                utterance,
+                ui_language=ui_language,
+                audio_bytes=audio_bytes,
+                audio_mime_type=audio_mime_type,
+                image_bytes=image_bytes,
+                image_mime_type=image_mime_type,
+                correlation_id=correlation_id,
+            )
     elif wf_state.get("awaiting_clarification"):
         extracted = ExtractedOrderPayload(
             detected_language=detected_lang,  # type: ignore[arg-type]
@@ -183,7 +195,20 @@ def run_agent_turn(
         )
         extraction_source = "CLARIFICATION_CONTINUATION"
     else:
-        extracted, extraction_source = extract_order_with_gemini(utterance, ui_language=ui_language, correlation_id=correlation_id)
+        extracted, extraction_source = extract_order_with_gemini(
+            utterance,
+            ui_language=ui_language,
+            audio_bytes=audio_bytes,
+            audio_mime_type=audio_mime_type,
+            image_bytes=image_bytes,
+            image_mime_type=image_mime_type,
+            correlation_id=correlation_id,
+        )
+
+    if extracted.transcript_text and not utterance.strip():
+        utterance = extracted.transcript_text
+    if (audio_bytes or image_bytes) and extracted.detected_language:
+        detected_lang = extracted.detected_language
 
     # Node 3: IntentRecognitionNode
     node_trace.append({"node": "IntentRecognitionNode", "status": "OK", "intent": extracted.intent})

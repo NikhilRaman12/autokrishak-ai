@@ -25,6 +25,9 @@ DEFAULT_LIVE_MODEL = os.environ.get(
     "gemini-2.5-flash-native-audio-preview-12-2025",
 )
 DEFAULT_VOICE_NAME = os.environ.get("GEMINI_LIVE_VOICE", "Aoede")
+GEMINI_LIVE_VAD_SILENCE_MS = int(os.environ.get("GEMINI_LIVE_VAD_SILENCE_MS", "1200"))
+GEMINI_LIVE_VAD_PREFIX_MS = int(os.environ.get("GEMINI_LIVE_VAD_PREFIX_MS", "40"))
+GEMINI_LIVE_MAX_RECONNECTS = int(os.environ.get("GEMINI_LIVE_MAX_RECONNECTS", "2"))
 GEMINI_TIMEOUT_SECONDS = float(os.environ.get("GEMINI_TIMEOUT_SECONDS", "20.0"))
 GEMINI_MAX_RETRIES = int(os.environ.get("GEMINI_MAX_RETRIES", "2"))
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -732,15 +733,37 @@ def post_pricing_quote(
 # ---------------------------------------------------------------------------
 # 14. /api/v1/conversations
 # ---------------------------------------------------------------------------
-@router.post("/conversations/turn", tags=["Conversations"])
-def post_conversation_turn(
+_MAX_MEDIA_BYTES = 5 * 1024 * 1024
+
+
+def _decode_b64_media(raw_b64: str | None, mime_type: str, expected_prefix: str) -> bytes | None:
+    if not raw_b64:
+        return None
+    if not mime_type.lower().startswith(expected_prefix):
+        raise HTTPException(status_code=400, detail=f"Unsupported MIME type '{mime_type}'. Expected {expected_prefix}*.")
+    cleaned = raw_b64.split(",", 1)[-1].strip()
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 media payload.") from exc
+    if len(decoded) > _MAX_MEDIA_BYTES:
+        raise HTTPException(status_code=413, detail="Media payload exceeds 5 MB limit.")
+    return decoded
+
+
+def _execute_conversation_turn(
     req: ConversationTurnRequest,
     request: Request,
-    distributor_id: str | None = None,
-    user: CurrentUser = Depends(require_permission("conversations:use")),
+    distributor_id: str | None,
+    user: CurrentUser,
 ) -> dict[str, Any]:
     dist_id = resolve_scoped_distributor(user, distributor_id)
     scoped_dealer = user.dealer_code if user.role_code == "RETAILER" else req.dealer_code
+    audio_bytes = _decode_b64_media(req.audio_b64, req.audio_mime_type, "audio/")
+    image_bytes = _decode_b64_media(req.image_b64, req.image_mime_type, "image/")
+    if not req.utterance.strip() and not audio_bytes and not image_bytes:
+        raise HTTPException(status_code=422, detail="Provide utterance text, audio_b64, or image_b64.")
+
     res = run_agent_turn(
         distributor_id=dist_id,
         utterance=req.utterance,
@@ -750,13 +773,37 @@ def post_conversation_turn(
         conversation_id=req.conversation_id,
         idempotency_key=req.idempotency_key,
         allow_partial_fulfilment=req.allow_partial_fulfilment,
-        channel=req.channel,
+        channel="MULTIMODAL" if (audio_bytes or image_bytes) and req.channel == "TEXT" else req.channel,
+        audio_bytes=audio_bytes,
+        audio_mime_type=req.audio_mime_type,
+        image_bytes=image_bytes,
+        image_mime_type=req.image_mime_type,
         actor_user_id=user.user_id,
         actor_role=user.role_code,
         correlation_id=_corr(request),
         db_path=_db(request),
     )
     return _ok(res, request)
+
+
+@router.post("/conversations/turn", tags=["Conversations"])
+def post_conversation_turn(
+    req: ConversationTurnRequest,
+    request: Request,
+    distributor_id: str | None = None,
+    user: CurrentUser = Depends(require_permission("conversations:use")),
+) -> dict[str, Any]:
+    return _execute_conversation_turn(req, request, distributor_id, user)
+
+
+@router.post("/conversations/turn-multimodal", tags=["Conversations"])
+def post_conversation_multimodal_turn(
+    req: ConversationTurnRequest,
+    request: Request,
+    distributor_id: str | None = None,
+    user: CurrentUser = Depends(require_permission("conversations:use")),
+) -> dict[str, Any]:
+    return _execute_conversation_turn(req, request, distributor_id, user)
 
 
 @router.get("/conversations/{conversation_id}", tags=["Conversations"])

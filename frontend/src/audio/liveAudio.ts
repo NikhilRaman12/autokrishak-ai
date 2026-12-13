@@ -63,6 +63,10 @@ export class PcmPlayer24k {
     }
   }
 
+  isPlaying(): boolean {
+    return this.activeSources.length > 0;
+  }
+
   close(): void {
     this.interrupt();
     if (this.ctx) {
@@ -106,6 +110,15 @@ export class MicStreamer16k {
   private ctx: AudioContext | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
   private processor: ScriptProcessorNode | null = null;
+  private muted = false;
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
 
   async start(
     onPcmChunk: (pcm16k: ArrayBuffer) => void,
@@ -124,6 +137,10 @@ export class MicStreamer16k {
     this.processor = this.ctx.createScriptProcessor(4096, 1, 1);
 
     this.processor.onaudioprocess = (event) => {
+      if (this.muted) {
+        onLevel?.(0);
+        return;
+      }
       const input = event.inputBuffer.getChannelData(0);
       if (onLevel) {
         let sumSq = 0;
@@ -139,6 +156,7 @@ export class MicStreamer16k {
   }
 
   stop(): void {
+    this.muted = false;
     if (this.processor) {
       this.processor.disconnect();
       this.processor.onaudioprocess = null;
@@ -157,4 +175,21 @@ export class MicStreamer16k {
       this.stream = null;
     }
   }
+}
+
+export function readFileAsBase64(file: File): Promise<{ base64: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read selected file.'));
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+      resolve({
+        base64,
+        mimeType: file.type || 'application/octet-stream',
+      });
+    };
+    reader.readAsDataURL(file);
+  });
 }
