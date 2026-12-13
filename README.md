@@ -1,159 +1,138 @@
-# AUTO-KRISHAK
-### Voice-Driven Agentic Operations for Agricultural Input Distribution
+# AutoKirshak-AI
+### India Multilingual Agentic Agricultural Input Distributor Operations Platform
 
-Auto-Krishak is an enterprise operations platform that enables agricultural input distributors and their dealer networks to receive, validate, confirm, and execute fertilizer, seed, and crop-protection orders through real-time voice conversations backed by deterministic Python transaction workflows.
+AutoKirshak-AI is an enterprise operations platform for agricultural input distributors, regional wholesalers, order-processing staff, sales representatives, and registered retailers across India. It converts unstructured multilingual voice and text retailer requests (English, Hindi, Telugu, Tamil, Marathi) into validated, authorized, idempotent, and auditable distributor orders.
 
-> **Synthetic Data Notice:** All pre-seeded dealers, SKUs, warehouse inventory figures, sample orders, and audit records in this repository are synthetic demonstration data.
-
----
-
-## Project Overview
-
-Agricultural input distribution runs on high-frequency, seasonal order spikes across regional dealers ordering fertilizers (Urea, DAP, MOP, NPK), hybrid seeds, and crop protection chemicals. Traditional order capture relies on manual phone calls, fragmented WhatsApp messages, and error-prone spreadsheet/ERP entry—leading to SKU pack-size mismatches, unverified stock promises, credit-limit breaches, and delayed dispatch scheduling.
-
-Auto-Krishak solves this single high-friction workflow end to end:
-- **Real-Time Native Voice Capture:** Connects directly to the **Google Gemini Live API** (`gemini-2.5-flash-native-audio-preview-12-2025`) over bidirectional WebSockets (`16kHz` 16-bit PCM input / `24kHz` 16-bit PCM output) with natural barge-in support and no cascaded STT/TTS pipeline.
-- **Deterministic Business Execution:** Gemini coordinates tool calls and natural spoken read-back, while Python + Pydantic + SQLite own every validation rule, stock check, GST/tier-discount calculation, credit limit check, idempotency guard, and atomic database write.
-- **Explicit Confirmation Gate:** No order, inventory reservation, or dispatch request can ever execute without explicit dealer confirmation following a complete spoken order summary.
+> **Data Provenance Notice:** All seeded distributors, dealers, SKUs, price lists, warehouse stock levels, sample orders, and user accounts are **synthetic demonstration fixtures** (`is_synthetic = true`). State-level crop significance and seasonal crop calendars cite authoritative Government of India publications (Ministry of Agriculture & Farmers Welfare / Directorate of Economics & Statistics, National Horticulture Board, ICAR), while unverified district-level production rankings are explicitly marked `UNAVAILABLE`.
 
 ---
 
-## Problem Statement & Target Users
+## India Market & Domain Configuration
 
-### Operational Bottlenecks Addressed
-1. **Ambiguous Verbal Orders:** Dealers frequently ask for generic items (*"10 bottles of fungicide"*) without specifying pack size (`500ml` vs `1L`) or exact SKU.
-2. **Stock & Credit Blind Spots:** Manual phone operators accept orders without real-time visibility into `on_hand - reserved` warehouse inventory or dealer credit holds.
-3. **Duplicate & Unaudited Transactions:** Re-sent messages or dropped calls result in duplicate dispatches and zero audit trail.
+### Supported States & Languages (Independent Selection)
+UI language selection is completely independent of the active state, and input language detection (`LanguageDetectionNode`) never assumes the spoken/written request matches the UI language.
 
-### Target Users
-- **Regional Agri-Input Distributors & Depot Managers:** Supervise inventory reservations, credit controls, and vehicle dispatch queues.
-- **Inside Sales / Order Desk Coordinators:** Monitor live voice sessions, review order previews, and audit transaction history.
-- **Agricultural Input Dealers:** Place, clarify, and confirm replenishment orders by speaking naturally.
+| State | Code | Primary Language | Additional Language |
+| :--- | :--- | :--- | :--- |
+| Tamil Nadu | `TN` | Tamil (`ta-IN`) | English (`en-IN`) |
+| Andhra Pradesh | `AP` | Telugu (`te-IN`) | English (`en-IN`) |
+| Maharashtra | `MH` | Marathi (`mr-IN`) | English (`en-IN`) |
+| Madhya Pradesh | `MP` | Hindi (`hi-IN`) | English (`en-IN`) |
+| Uttar Pradesh | `UP` | Hindi (`hi-IN`) | English (`en-IN`) |
 
----
-
-## Architecture Diagram
-
-```mermaid
-flowchart LR
-    Dealer["Dealer / Operator Browser\n(React + Vite + Web Audio API)"]
-    WS["FastAPI WebSocket Bridge\n(/ws/live: 16kHz PCM In / 24kHz PCM Out)"]
-    Gemini["Google Gemini Live API\n(Native Audio + Tool Calling)"]
-    Tools["Deterministic Python Tools\n(Pydantic Validation & Business Rules)"]
-    DB[("SQLite Database\n(Dealers, SKUs, Inventory,\nOrders, Dispatches, Audit Logs)")]
-
-    Dealer <-->|"Bidirectional Audio & JSON Events"| WS
-    WS <-->|"client.aio.live.connect"| Gemini
-    Gemini -->|"Function Calls"| WS
-    WS -->|"Dispatch"| Tools
-    Tools <-->|"BEGIN IMMEDIATE Transactions"| DB
-    Tools -->|"Structured Tool Results"| WS
-    WS -->|"send_tool_response"| Gemini
-```
+### Supported Crops & Authoritative Grounding
+- **Crops:** Rice (`RICE`), Wheat (`WHEAT`), Cotton (`COTTON`), Chilli (`CHILLI`), Banana (`BANANA`).
+- **Crop-State Profiles:** Grounded in MoAFW/DES *Agricultural Statistics at a Glance* and *National Horticulture Board* profiles (e.g., Wheat is `NEGLIGIBLE` and unsupported in `AP`/`TN`, `MAJOR` in `UP`/`MP`; Chilli is `MAJOR` in `AP`/`MP`; Cotton is `MAJOR` in `MH`).
 
 ---
 
-## Agent Workflow Diagram
+## Architecture & 13-Node Agent Workflow
 
 ```mermaid
 flowchart TD
-    A["Dealer Speaks Order Request"] --> B["Gemini Live Understands Intent"]
-    B --> C["identify_dealer & identify_product_sku"]
-    C --> D{"Missing or Ambiguous\nDealer / SKU / Unit?"}
-    D -- "Yes" --> E["Ask Targeted Clarifying Question"]
-    E --> A
-    D -- "No" --> F["prepare_order_preview\n(Validate Qty, Stock, Tier Discount, GST, Credit, Delivery)"]
-    F --> G{"Validation & Stock OK?"}
-    G -- "No" --> H["Explain Guardrail Error & Propose Options"]
-    G -- "Yes" --> I["Read Back Complete Order Summary via Voice"]
-    I --> J{"Explicit Dealer Confirmation?"}
-    J -- "No / Cancelled" --> K["Abort Without DB Write"]
-    J -- "Yes" --> L["execute_confirmed_order\n(Idempotency Check -> Create Order -> Reserve Stock -> Schedule Dispatch)"]
-    L --> M["Return Order ID, Dispatch ID & Audit Status"]
+    A[ConversationInputNode] --> B[LanguageDetectionNode]
+    B --> C[IntentRecognitionNode]
+    C --> D[OrderExtractionNode — Gemini Structured Output / Deterministic Adapter]
+    D --> E[ProductResolutionNode — Multilingual Aliases + Confidence]
+    E --> F{Missing or Ambiguous?}
+    F -- Yes --> G[ClarificationNode — Localized Prompt]
+    F -- No --> H[DealerPolicyValidationNode]
+    H --> I[InventoryValidationNode — Full / Partial Proposal]
+    I --> J[PricingValidationNode — Decimal Arithmetic]
+    J --> K[ApprovalNode — PENDING_APPROVAL + Localized Read-Back]
+    K --> L{Authorized Manager Approval?}
+    L -- Approved --> M[OrderExecutionNode — Atomic Stock Reservation & Fulfilment]
+    M --> N[AuditNode — Immutable audit_events]
 ```
 
----
-
-## Technology Stack
-
-| Layer | Technology | Purpose |
-| :--- | :--- | :--- |
-| **Voice & Multimodal AI** | Google Gemini Live API (`google-genai` SDK) | Bidirectional native audio (`16kHz` PCM in / `24kHz` PCM out), barge-in, live transcriptions, and tool calling |
-| **Backend & Orchestration** | Python 3.11, FastAPI, Uvicorn, WebSockets | Real-time WebSocket audio bridge, REST APIs, and tool execution |
-| **Validation & Rules** | Pydantic v2 | Strict schema validation, unit normalization, pricing, and credit/stock guardrails |
-| **Persistence** | SQLite (WAL mode, `BEGIN IMMEDIATE`) | Reliable transactional storage for orders, inventory reservations, dispatches, and audit logs |
-| **Frontend** | React 18, TypeScript, Vite, Tailwind CSS, Web Audio API | Enterprise operations console, 16kHz/24kHz PCM audio worklet/capture, and ROI estimator |
-| **Testing** | Pytest, FastAPI TestClient | Automated verification of business rules, confirmation gates, idempotency, and API failure handling |
+### Strict Separation of Responsibilities
+- **Google Gemini (`google-genai` SDK):** Performs multilingual understanding, intent detection, structured entity extraction (`response_schema`), and optional native bidirectional voice (`LiveConnectConfig` via `/ws/live`).
+- **Deterministic Python Services:** Own every stock availability check, Decimal pricing & GST computation, dealer credit limit verification, 10-state transition guard, authorized human approval gate, idempotency protection, and atomic `BEGIN IMMEDIATE` database commits.
+- **Security:** Gemini API keys remain strictly server-side (`.env`), never exposed to the browser.
 
 ---
 
-## Setup and Execution Instructions
+## Setup & Local Execution
 
 ### Prerequisites
 - Python 3.11+ and `uv`
 - Node.js 20+ and `npm`
-- Optional for live voice: A valid `GEMINI_API_KEY` from Google AI Studio
 
-### 1. Install Backend Dependencies
+### 1. Configure Environment
 ```bash
-uv sync
+cp .env.example .env
+# Edit .env to set AUTH_SECRET_KEY and optionally GEMINI_API_KEY
 ```
 
-### 2. Build Frontend Assets
+### 2. Install & Build
 ```bash
+uv sync
 cd frontend
 npm install
 npm run build
 cd ..
 ```
 
-### 3. Configure Environment
-Copy `.env.example` to `.env` and set your `GEMINI_API_KEY` if you want to run Gemini Live native audio sessions:
-```bash
-cp .env.example .env
-```
-*(If no valid API key is present, Auto-Krishak starts cleanly and provides a transparent Deterministic Demo Mode without fabricating live connections.)*
-
-### 4. Start the Application
+### 3. Run Locally
 ```bash
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
-Open `http://127.0.0.1:8000` in your browser.
+Open `http://127.0.0.1:8000`.
+API Documentation (OpenAPI/Swagger): `http://127.0.0.1:8000/api/v1/docs`.
+
+### Demo Login Credentials (`SYNTHETIC DEMO`)
+All seeded demo accounts use password `DemoPass@2026`:
+- `west.manager` (`DISTRIBUTOR_MANAGER`, `DIST-WEST-01`, Maharashtra/MP)
+- `south.manager` (`DISTRIBUTOR_MANAGER`, `DIST-SOUTH-01`, AP/TN)
+- `north.manager` (`DISTRIBUTOR_MANAGER`, `DIST-NORTH-01`, UP)
+- `west.staff` (`ORDER_STAFF`, `DIST-WEST-01`)
+- `retailer.ap` / `retailer.mh` / `retailer.tn` / `retailer.up` (`RETAILER`)
+- `platform.admin` (`PLATFORM_ADMIN`)
 
 ---
 
-## Demo Scenarios
+## Testing & Verification Commands
 
-All scenarios can be executed via **Gemini Live Audio** (with a valid `GEMINI_API_KEY`) or one-click **Deterministic Demo Mode** on the **Live Voice Order Desk**:
-
-1. **Standard Multi-Item Order (`DLR-101`):**
-   *"Hello, this is Kisan Seva Agro Kendra DLR-101. I need 40 bags of Urea and 15 bags of DAP for tomorrow."*
-   - Validates active Gold dealer, resolves both SKUs, checks warehouse stock, calculates 3% tier discount + 5% GST, produces spoken read-back, and awaits explicit confirmation before creating Order ID + Dispatch ID.
-2. **Ambiguous SKU Clarification (`DLR-102`):**
-   *"This is Malwa Krishi Bhandar DLR-102. Send 10 bottles of fungicide."*
-   - Detects ambiguity between `CROP-FUNG-500` (500ml) and `CROP-FUNG-1L` (1L) and prompts for pack-size clarification before previewing.
-3. **Insufficient Inventory Guardrail:**
-   *"DLR-101 here, I want 500 bags of NPK 19:19:19."*
-   - Rejects cleanly because available stock is lower than 500 bags.
-4. **Credit Hold Dealer Guardrail (`DLR-106`):**
-   *"Deccan Crop Care DLR-106 requesting 20 bags of Urea."*
-   - Blocks order creation because `DLR-106` is flagged `HOLD`.
-
----
-
-## Testing Instructions
-
-Run the automated test suite covering dealer validation, SKU resolution, inventory checks, unit/quantity rules, pricing, ambiguity clarification, confirmation gating, duplicate prevention, dispatch generation, ROI math, and API error handling:
-
+### Backend Tests (`pytest`)
 ```bash
 uv run pytest -v
 ```
+Covers:
+- RBAC & JWT refresh/logout & cross-distributor/cross-retailer tenant isolation
+- Multilingual product resolution across all 5 languages + ambiguity + failure guards
+- Decimal pricing, 10-state transition machine, inventory concurrency (thread-safe reservation)
+- All 5 end-to-end scenarios (Telugu order, Marathi ambiguity, Hindi stock shortage partial proposal, Tamil duplicate idempotency, English approval & audit)
+- Mocked Gemini structured extraction, failure fallback, and `/ws/live` WebSocket readiness
+
+### Frontend Tests, Type Checking & Production Build
+```bash
+cd frontend
+npm test
+npx tsc -b
+npm run build
+```
+
+---
+
+## Docker Deployment
+```bash
+docker compose build
+docker compose up -d
+# Optional PostgreSQL profile:
+docker compose --profile postgres up -d
+```
+
+### Deployment Checklist
+1. Replace `AUTH_SECRET_KEY` in `.env` with a cryptographically random 32+ byte secret.
+2. Configure `CORS_ORIGINS` for your exact domain(s).
+3. Set `GEMINI_API_KEY`, `GEMINI_TEXT_MODEL`, and `GEMINI_LIVE_MODEL` in server `.env` (never in frontend code).
+4. Run database migrations (`migrations/sqlite/` for SQLite or `migrations/postgres/` for PostgreSQL).
+5. Verify `/api/v1/health` returns `database_ready: true`.
 
 ---
 
 ## Known Limitations
-
-- **Gemini Live API Key Requirement:** Native bidirectional audio streaming requires a valid `GEMINI_API_KEY` with access to `gemini-2.5-flash-native-audio-preview-12-2025` (or another configured Live-compatible model). Without valid credentials, the application transparently falls back to Deterministic Demo Mode.
-- **Browser Microphone Permissions:** Live voice capture requires HTTPS or `localhost` (`127.0.0.1`) microphone access in a modern Chromium/Firefox/Safari browser.
-- **Single-Node SQLite Storage:** Suitable for MVP and single-depot deployments; multi-region concurrent distribution centers would migrate `app/db.py` to PostgreSQL/Cloud SQL with row-level locking.
-- **Illustrative ROI & Synthetic Data:** All dataset records and unit-economics defaults are synthetic/illustrative planning estimates, not measured production metrics.
+- **Database Driver:** Out-of-the-box runtime executes against SQLite WAL (`migrations/sqlite/001_initial_schema.sql`). PostgreSQL schema (`migrations/postgres/001_initial_schema.sql`) and Docker Compose PostgreSQL service are provided, while migrating runtime SQL queries to `psycopg` / SQLAlchemy is needed before multi-node PostgreSQL execution.
+- **Gemini Live Native Audio:** Requires a valid server `GEMINI_API_KEY` with access to `GEMINI_LIVE_MODEL`. When credentials are absent or unavailable, the platform transparently operates in `DETERMINISTIC_ADAPTER` mode without claiming live Gemini audio.
+- **Forecasting Module:** Provides chronological baseline evaluation (`Naive Persistence` vs `3-Period Moving Average` across MAE, RMSE, WAPE, Bias) and enforces a minimum history threshold; synthetic demo data is never presented as a validated national demand forecast.
+- **Logistics:** Fulfilment tracks internal depot dispatch states (`PENDING`, `DISPATCH_PREPARED`, `IN_TRANSIT`, `DELIVERED`) with no external third-party courier API integration claimed.

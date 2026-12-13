@@ -1,0 +1,46 @@
+services:
+  autokirshak-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: autokirshak-ai
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: production
+      AUTO_KRISHAK_DB_PATH: /app/data/auto_krishak.db
+    volumes:
+      - autokirshak_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health').read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: autokirshak-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-autokirshak}
+      POSTGRES_USER: ${POSTGRES_USER:-autokirshak}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_env}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/postgres/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-autokirshak}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    profiles:
+      - postgres
+
+volumes:
+  autokirshak_data:
+  postgres_data:
